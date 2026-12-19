@@ -551,6 +551,8 @@ export function useCallingTime() {
   // WebSocket lifecycle with auto-reconnect
   useEffect(() => {
     let closedByUnmount = false;
+    let failedAttempts = 0;
+    const isStaticPagesHost = window.location.hostname.endsWith('.github.io');
 
     const connect = () => {
       if (closedByUnmount) return;
@@ -563,6 +565,7 @@ export function useCallingTime() {
           ws.close();
           return;
         }
+        failedAttempts = 0;
         setConnectionStatus('connected');
         if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
         pingTimerRef.current = window.setInterval(() => {
@@ -587,7 +590,11 @@ export function useCallingTime() {
           pingTimerRef.current = null;
         }
         if (closedByUnmount) return;
+        failedAttempts += 1;
         setConnectionStatus('disconnected');
+        if (isStaticPagesHost && failedAttempts >= 2) {
+          return;
+        }
         if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = window.setTimeout(connect, 1800);
       };

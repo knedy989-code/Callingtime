@@ -26,8 +26,18 @@ jobs:
         with:
           node-version: 22
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install dependencies
-        run: npm install
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Build
         run: npm run build
