@@ -63,8 +63,6 @@ export function LobbyView({
     onJoinCall(joinCode);
   };
 
-  const isConnecting = connectionStatus === 'connecting';
-
   return (
     <main className="relative flex min-h-full w-full items-center justify-center bg-[#090b0f] px-5 py-8 sm:px-8 lg:px-12">
       <div className="mx-auto grid w-full max-w-6xl grid-cols-1 items-center gap-10 lg:grid-cols-[minmax(0,440px)_minmax(0,1fr)] lg:gap-16">
@@ -108,7 +106,7 @@ export function LobbyView({
           <div className="mt-5">
             <button
               type="button"
-              disabled={isJoining || isConnecting}
+              disabled={isJoining}
               onClick={handleCreateSubmit}
               className="flex min-h-[52px] w-full items-center justify-center gap-2.5 rounded-xl bg-emerald-600 px-6 text-[15px] font-semibold text-white transition-all duration-150 hover:bg-emerald-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
@@ -189,7 +187,7 @@ export function LobbyView({
               />
               <button
                 type="submit"
-                disabled={joinCode.length !== 4 || isJoining || isConnecting}
+                disabled={joinCode.length !== 4 || isJoining}
                 className="flex min-h-[50px] shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-5 text-sm font-semibold text-[#090b0f] transition-all duration-150 hover:bg-white/90 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-white/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 whitespace-nowrap"
               >
                 Join
@@ -207,8 +205,8 @@ export function LobbyView({
           <div className="mt-6 flex flex-wrap items-center gap-4">
             <PWAInstallButton />
             {connectionStatus === 'disconnected' && (
-              <span className="text-xs text-amber-400">
-                Reconnecting to calling server...
+              <span className="text-xs text-white/50">
+                Connecting via peer-to-peer mode
               </span>
             )}
           </div>

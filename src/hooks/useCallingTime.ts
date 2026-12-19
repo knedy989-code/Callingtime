@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { PeerRoomClient } from '../lib/peerRoom';
 import type {
   ChatMessage,
   ClientMessage,
@@ -34,6 +35,15 @@ function getWsUrl(): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
+function isKnownStaticHost(): boolean {
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host.endsWith('.github.io') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
+}
+
 export function useCallingTime() {
   const [displayName, setDisplayNameState] = useState<string>(loadInitialDisplayName);
   const [roomCode, setRoomCode] = useState<string | null>(null);
@@ -62,12 +72,19 @@ export function useCallingTime() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const peerRoomRef = useRef<PeerRoomClient | null>(null);
+  const modeRef = useRef<'ws' | 'p2p'>(
+    typeof window !== 'undefined' && isKnownStaticHost() ? 'p2p' : 'ws',
+  );
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
+  const pendingActionRef = useRef<ClientMessage | null>(null);
+  const pendingTimeoutRef = useRef<number | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const selfIdRef = useRef<string | null>(null);
   const roomCodeRef = useRef<string | null>(null);
+  const avatarHueRef = useRef<number>(152);
   const localCameraStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const isMutedRef = useRef(false);
@@ -78,6 +95,7 @@ export function useCallingTime() {
 
   selfIdRef.current = selfId;
   roomCodeRef.current = roomCode;
+  avatarHueRef.current = avatarHue;
   localCameraStreamRef.current = localCameraStream;
   localScreenStreamRef.current = localScreenStream;
   isMutedRef.current = isMuted;
@@ -147,6 +165,44 @@ export function useCallingTime() {
         setMediaNotice(null);
       }
       localCameraStreamRef.current = stream;
+      if (modeRef.current === 'p2p' && !isScreenSharingRef.current) {
+        peerRoomRef.current?.setLocalStream(stream);
+      }
+
+      // Attach newly acquired tracks to any already-open peer connections
+      for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+        let needsOffer = false;
+        const audioTrack = stream.getAudioTracks()[0];
+        if (audioTrack && !pc.getSenders().some((s) => s.track?.kind === 'audio')) {
+          pc.addTrack(audioTrack, stream);
+          needsOffer = true;
+        }
+        const videoTrack = stream.getVideoTracks()[0];
+        if (
+          videoTrack &&
+          !isScreenSharingRef.current &&
+          !pc.getSenders().some((s) => s.track?.kind === 'video')
+        ) {
+          pc.addTrack(videoTrack, stream);
+          needsOffer = true;
+        }
+        if (needsOffer && pc.signalingState === 'stable') {
+          pc.createOffer()
+            .then(async (offer) => {
+              if (pc.signalingState === 'closed') return;
+              await pc.setLocalDescription(offer);
+              if (pc.localDescription) {
+                sendSignal({
+                  type: 'signal:offer',
+                  targetPeerId: peerId,
+                  payload: pc.localDescription.toJSON(),
+                });
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+
       return stream;
     } catch {
       // Retry audio-only in case camera is locked or missing
@@ -167,6 +223,27 @@ export function useCallingTime() {
           setMediaNotice('No camera detected — joined with microphone only.');
         }
         localCameraStreamRef.current = audioOnly;
+        for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+          const audioTrack = audioOnly.getAudioTracks()[0];
+          if (audioTrack && !pc.getSenders().some((s) => s.track?.kind === 'audio')) {
+            pc.addTrack(audioTrack, audioOnly);
+            if (pc.signalingState === 'stable') {
+              pc.createOffer()
+                .then(async (offer) => {
+                  if (pc.signalingState === 'closed') return;
+                  await pc.setLocalDescription(offer);
+                  if (pc.localDescription) {
+                    sendSignal({
+                      type: 'signal:offer',
+                      targetPeerId: peerId,
+                      payload: pc.localDescription.toJSON(),
+                    });
+                  }
+                })
+                .catch(() => undefined);
+            }
+          }
+        }
         return audioOnly;
       } catch {
         if (mountedRef.current) {
@@ -267,7 +344,7 @@ export function useCallingTime() {
     const camTrack = camStream?.getVideoTracks()[0];
     if (camTrack && camTrack.readyState === 'live') return camTrack;
     return null;
-  }, []);
+  }, [sendSignal]);
 
   const createPeerConnection = useCallback(
     (peerId: string, isInitiator: boolean): RTCPeerConnection => {
@@ -382,6 +459,14 @@ export function useCallingTime() {
       const camTrack = localCameraStreamRef.current?.getVideoTracks()[0] ?? null;
       if (camTrack) {
         camTrack.enabled = !isCameraOffRef.current;
+      }
+
+      if (modeRef.current === 'p2p') {
+        peerRoomRef.current?.replaceOutgoingVideoTrack(camTrack);
+        if (notifyServer && roomCodeRef.current) {
+          peerRoomRef.current?.updateSelfState({ isScreenSharing: false });
+        }
+        return;
       }
 
       for (const pc of peerConnectionsRef.current.values()) {
@@ -548,11 +633,98 @@ export function useCallingTime() {
   const handleServerMessageRef = useRef(handleServerMessage);
   handleServerMessageRef.current = handleServerMessage;
 
-  // WebSocket lifecycle with auto-reconnect
+  const getOrCreatePeerRoom = useCallback((): PeerRoomClient => {
+    if (peerRoomRef.current) return peerRoomRef.current;
+    const client = new PeerRoomClient({
+      onJoined: ({ code, selfId: myId, peers, chatHistory }) => {
+        setIsJoining(false);
+        setCreateError(null);
+        setJoinError(null);
+        setRenameError(null);
+        setRoomCode(code);
+        setSelfId(myId);
+        setCallStartedAt(Date.now());
+        setChatMessages(chatHistory);
+        setRemotePeers(
+          peers.map((p) => ({
+            ...p,
+            stream: null,
+            connectionState: 'connecting',
+          })),
+        );
+      },
+      onCodeChanged: (code) => {
+        setRoomCode(code);
+        setRenameError(null);
+        pushToast(`Call code updated to ${code}`, 'success');
+      },
+      onPeerJoined: (peer) => {
+        setRemotePeers((prev) => {
+          if (prev.some((p) => p.id === peer.id)) return prev;
+          return [...prev, { ...peer, stream: null, connectionState: 'connecting' }];
+        });
+        pushToast(`${peer.displayName} joined the call`, 'neutral');
+      },
+      onPeerUpdated: (peer) => {
+        setRemotePeers((prev) =>
+          prev.map((p) => (p.id === peer.id ? { ...p, ...peer } : p)),
+        );
+      },
+      onPeerLeft: (peerId) => {
+        setRemotePeers((prev) => {
+          const leaving = prev.find((p) => p.id === peerId);
+          if (leaving) {
+            pushToast(`${leaving.displayName} left the call`, 'neutral');
+          }
+          return prev.filter((p) => p.id !== peerId);
+        });
+      },
+      onPeerStream: (peerId, stream) => {
+        setRemotePeers((prev) =>
+          prev.map((p) => (p.id === peerId ? { ...p, stream } : p)),
+        );
+      },
+      onPeerStateChange: (peerId, state) => {
+        setRemotePeers((prev) =>
+          prev.map((p) => (p.id === peerId ? { ...p, connectionState: state } : p)),
+        );
+      },
+      onChatMessage: (message) => {
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === message.id)) return prev;
+          return [...prev, message];
+        });
+      },
+      onError: (context, message) => {
+        setIsJoining(false);
+        if (context === 'create') setCreateError(message);
+        else if (context === 'rename') setRenameError(message);
+        else setJoinError(message);
+      },
+    });
+    peerRoomRef.current = client;
+    return client;
+  }, [pushToast]);
+
+  // WebSocket lifecycle with automatic PeerJS fallback for static hosts (GitHub Pages)
   useEffect(() => {
+    if (isKnownStaticHost()) {
+      modeRef.current = 'p2p';
+      setConnectionStatus('connected');
+      return () => {
+        peerRoomRef.current?.destroy();
+        peerRoomRef.current = null;
+        if (localCameraStreamRef.current) {
+          localCameraStreamRef.current.getTracks().forEach((t) => t.stop());
+        }
+        if (localScreenStreamRef.current) {
+          localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
+        }
+      };
+    }
+
     let closedByUnmount = false;
     let failedAttempts = 0;
-    const isStaticPagesHost = window.location.hostname.endsWith('.github.io');
 
     const connect = () => {
       if (closedByUnmount) return;
@@ -566,7 +738,17 @@ export function useCallingTime() {
           return;
         }
         failedAttempts = 0;
+        modeRef.current = 'ws';
         setConnectionStatus('connected');
+        if (pendingActionRef.current) {
+          const pending = pendingActionRef.current;
+          pendingActionRef.current = null;
+          if (pendingTimeoutRef.current) {
+            window.clearTimeout(pendingTimeoutRef.current);
+            pendingTimeoutRef.current = null;
+          }
+          ws.send(JSON.stringify(pending));
+        }
         if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
         pingTimerRef.current = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -591,12 +773,45 @@ export function useCallingTime() {
         }
         if (closedByUnmount) return;
         failedAttempts += 1;
-        setConnectionStatus('disconnected');
-        if (isStaticPagesHost && failedAttempts >= 2) {
+        if (failedAttempts >= 2 && !roomCodeRef.current) {
+          // Switch cleanly to serverless PeerJS mode if no /ws backend exists
+          modeRef.current = 'p2p';
+          setConnectionStatus('connected');
+          if (pendingActionRef.current) {
+            const pending = pendingActionRef.current;
+            pendingActionRef.current = null;
+            if (pendingTimeoutRef.current) {
+              window.clearTimeout(pendingTimeoutRef.current);
+              pendingTimeoutRef.current = null;
+            }
+            const client = getOrCreatePeerRoom();
+            client.setLocalStream(localCameraStreamRef.current);
+            if (pending.type === 'room:create') {
+              void client.createRoom(
+                {
+                  displayName: pending.displayName,
+                  isMuted: pending.isMuted,
+                  isCameraOff: pending.isCameraOff,
+                  isScreenSharing: false,
+                  avatarHue: avatarHueRef.current,
+                },
+                pending.customCode,
+              );
+            } else if (pending.type === 'room:join') {
+              client.joinRoom(pending.code, {
+                displayName: pending.displayName,
+                isMuted: pending.isMuted,
+                isCameraOff: pending.isCameraOff,
+                isScreenSharing: false,
+                avatarHue: avatarHueRef.current,
+              });
+            }
+          }
           return;
         }
+        setConnectionStatus('disconnected');
         if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = window.setTimeout(connect, 1800);
+        reconnectTimerRef.current = window.setTimeout(connect, 1500);
       };
 
       ws.onerror = () => {
@@ -609,11 +824,14 @@ export function useCallingTime() {
     return () => {
       closedByUnmount = true;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (pendingTimeoutRef.current) window.clearTimeout(pendingTimeoutRef.current);
       if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
+      peerRoomRef.current?.destroy();
+      peerRoomRef.current = null;
       closeAllPeerConnections();
       if (localCameraStreamRef.current) {
         localCameraStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -622,10 +840,43 @@ export function useCallingTime() {
         localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [closeAllPeerConnections]);
+  }, [closeAllPeerConnections, getOrCreatePeerRoom]);
+
+  const queueOrSendCallAction = useCallback(
+    (payload: ClientMessage, target: 'create' | 'join') => {
+      if (pendingTimeoutRef.current) {
+        window.clearTimeout(pendingTimeoutRef.current);
+        pendingTimeoutRef.current = null;
+      }
+
+      const sent = sendSignal(payload);
+      if (sent) {
+        pendingActionRef.current = null;
+        return;
+      }
+
+      // Queue until WebSocket connects (with timeout so button never spins forever)
+      pendingActionRef.current = payload;
+      pendingTimeoutRef.current = window.setTimeout(() => {
+        if (pendingActionRef.current === payload) {
+          pendingActionRef.current = null;
+          setIsJoining(false);
+          const message = window.location.hostname.endsWith('.github.io')
+            ? 'Live calling requires the callingtime server (GitHub Pages only hosts static files). Open the hosted app URL to start or join calls.'
+            : 'Unable to reach the calling server. Check your connection and try again.';
+          if (target === 'create') {
+            setCreateError(message);
+          } else {
+            setJoinError(message);
+          }
+        }
+      }, 6000);
+    },
+    [sendSignal],
+  );
 
   const startCall = useCallback(
-    async (customCode?: string) => {
+    (customCode?: string) => {
       setCreateError(null);
       setJoinError(null);
       if (customCode && !/^\d{4}$/.test(customCode)) {
@@ -633,25 +884,41 @@ export function useCallingTime() {
         return;
       }
       setIsJoining(true);
-      await ensureLocalMedia();
+      void ensureLocalMedia();
       const name = displayName.trim() || 'Guest';
-      const sent = sendSignal({
-        type: 'room:create',
-        displayName: name,
-        customCode: customCode || undefined,
-        isMuted: isMutedRef.current,
-        isCameraOff: isCameraOffRef.current,
-      });
-      if (!sent) {
-        setIsJoining(false);
-        setCreateError('Reconnecting to server. Please try again in a moment.');
+
+      if (modeRef.current === 'p2p') {
+        const client = getOrCreatePeerRoom();
+        client.setLocalStream(localCameraStreamRef.current);
+        void client.createRoom(
+          {
+            displayName: name,
+            isMuted: isMutedRef.current,
+            isCameraOff: isCameraOffRef.current,
+            isScreenSharing: false,
+            avatarHue,
+          },
+          customCode || undefined,
+        );
+        return;
       }
+
+      queueOrSendCallAction(
+        {
+          type: 'room:create',
+          displayName: name,
+          customCode: customCode || undefined,
+          isMuted: isMutedRef.current,
+          isCameraOff: isCameraOffRef.current,
+        },
+        'create',
+      );
     },
-    [displayName, ensureLocalMedia, sendSignal],
+    [avatarHue, displayName, ensureLocalMedia, getOrCreatePeerRoom, queueOrSendCallAction],
   );
 
   const joinCall = useCallback(
-    async (code: string) => {
+    (code: string) => {
       setJoinError(null);
       setCreateError(null);
       const cleaned = code.replace(/\D/g, '').slice(0, 4);
@@ -660,27 +927,45 @@ export function useCallingTime() {
         return;
       }
       setIsJoining(true);
-      await ensureLocalMedia();
+      void ensureLocalMedia();
       const name = displayName.trim() || 'Guest';
-      const sent = sendSignal({
-        type: 'room:join',
-        code: cleaned,
-        displayName: name,
-        isMuted: isMutedRef.current,
-        isCameraOff: isCameraOffRef.current,
-      });
-      if (!sent) {
-        setIsJoining(false);
-        setJoinError('Reconnecting to server. Please try again in a moment.');
+
+      if (modeRef.current === 'p2p') {
+        const client = getOrCreatePeerRoom();
+        client.setLocalStream(localCameraStreamRef.current);
+        client.joinRoom(cleaned, {
+          displayName: name,
+          isMuted: isMutedRef.current,
+          isCameraOff: isCameraOffRef.current,
+          isScreenSharing: false,
+          avatarHue,
+        });
+        return;
       }
+
+      queueOrSendCallAction(
+        {
+          type: 'room:join',
+          code: cleaned,
+          displayName: name,
+          isMuted: isMutedRef.current,
+          isCameraOff: isCameraOffRef.current,
+        },
+        'join',
+      );
     },
-    [displayName, ensureLocalMedia, sendSignal],
+    [avatarHue, displayName, ensureLocalMedia, getOrCreatePeerRoom, queueOrSendCallAction],
   );
 
   const leaveCall = useCallback(() => {
     void stopScreenShareInternal(false);
-    sendSignal({ type: 'room:leave' });
-    closeAllPeerConnections();
+    if (modeRef.current === 'p2p') {
+      peerRoomRef.current?.destroy();
+      peerRoomRef.current = null;
+    } else {
+      sendSignal({ type: 'room:leave' });
+      closeAllPeerConnections();
+    }
     setRoomCode(null);
     setSelfId(null);
     setCallStartedAt(null);
@@ -697,6 +982,10 @@ export function useCallingTime() {
         return false;
       }
       setRenameError(null);
+      if (modeRef.current === 'p2p') {
+        void peerRoomRef.current?.renameCode(cleaned);
+        return true;
+      }
       return sendSignal({ type: 'room:rename-code', newCode: cleaned });
     },
     [sendSignal],
@@ -716,7 +1005,11 @@ export function useCallingTime() {
       });
     }
     if (roomCodeRef.current) {
-      sendSignal({ type: 'peer:state', isMuted: nextMuted });
+      if (modeRef.current === 'p2p') {
+        peerRoomRef.current?.updateSelfState({ isMuted: nextMuted });
+      } else {
+        sendSignal({ type: 'peer:state', isMuted: nextMuted });
+      }
     }
   }, [ensureLocalMedia, sendSignal]);
 
@@ -734,7 +1027,11 @@ export function useCallingTime() {
       });
     }
     if (roomCodeRef.current) {
-      sendSignal({ type: 'peer:state', isCameraOff: nextOff });
+      if (modeRef.current === 'p2p') {
+        peerRoomRef.current?.updateSelfState({ isCameraOff: nextOff });
+      } else {
+        sendSignal({ type: 'peer:state', isCameraOff: nextOff });
+      }
     }
   }, [ensureLocalMedia, sendSignal]);
 
@@ -769,6 +1066,15 @@ export function useCallingTime() {
       screenTrack.onended = () => {
         void stopScreenShareInternal(true);
       };
+
+      if (modeRef.current === 'p2p') {
+        peerRoomRef.current?.replaceOutgoingVideoTrack(screenTrack);
+        if (roomCodeRef.current) {
+          peerRoomRef.current?.updateSelfState({ isScreenSharing: true });
+        }
+        pushToast('You are sharing your screen', 'success');
+        return;
+      }
 
       for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
         const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
@@ -810,6 +1116,9 @@ export function useCallingTime() {
     (text: string): boolean => {
       const trimmed = text.trim();
       if (!trimmed || !roomCodeRef.current) return false;
+      if (modeRef.current === 'p2p') {
+        return Boolean(peerRoomRef.current?.sendChat(trimmed));
+      }
       return sendSignal({ type: 'chat:send', text: trimmed.slice(0, 500) });
     },
     [sendSignal],
